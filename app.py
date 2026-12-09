@@ -85,26 +85,11 @@ def init_db():
 conn = init_db()
 
 # --- API ANAHTARLARI ---
-ODDS_API_KEY = st.secrets.get("ODDS_API_KEY", "")
-SPORTS_API_KEY = st.secrets.get("SPORTS_API_KEY", "")
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+ODDS_API_KEY = st.secrets.get("ODDS_API_KEY", "").strip()
+SPORTS_API_KEY = st.secrets.get("SPORTS_API_KEY", "").strip()
+GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "").strip()
 
-# --- SPOR DALLARI HARİTASI ---
-SPOR_HARITASI = {
-    "Futbol - Premier Lig": {"odds_key": "soccer_epl", "api_sport": "football", "league_id": 39},
-    "Futbol - La Liga": {"odds_key": "soccer_spain_la_liga", "api_sport": "football", "league_id": 140},
-    "Futbol - Bundesliga": {"odds_key": "soccer_germany_bundesliga", "api_sport": "football", "league_id": 78},
-    "Futbol - Serie A": {"odds_key": "soccer_italy_serie_a", "api_sport": "football", "league_id": 135},
-    "Futbol - Ligue 1": {"odds_key": "soccer_france_ligue_one", "api_sport": "football", "league_id": 61},
-    "Futbol - Süper Lig": {"odds_key": "soccer_turkey_super_league", "api_sport": "football", "league_id": 203},
-    "Futbol - Şampiyonlar Ligi": {"odds_key": "soccer_uefa_champs_league", "api_sport": "football", "league_id": 2},
-    "NHL - Buz Hokeyi": {"odds_key": "icehockey_nhl", "api_sport": "hockey", "league_id": 57},
-    "NBA - Basketbol": {"odds_key": "basketball_nba", "api_sport": "basketball", "league_id": 12},
-    "Euroleague - Basketbol": {"odds_key": "basketball_euroleague", "api_sport": "basketball", "league_id": 120},
-    "Tenis - ATP/WTA": {"odds_key": "tennis_atp_us_open", "api_sport": "tennis", "league_id": 0}
-}
-
-# --- GELİŞMİŞ MATEMATİKSEL FONKSİYONLAR ---
+# --- MATEMATİKSEL FONKSİYONLAR ---
 def marjsiz_olasilik_hesapla(oranlar_dict):
     gecerli = {k: v for k, v in oranlar_dict.items() if v and v > 1.0}
     if not gecerli:
@@ -144,25 +129,48 @@ def mac_poisson_matrisi(ev_xg, dep_xg):
         "KG Var %": round(btts * 100, 1)
     }
 
-# --- VERİ ÇEKME ---
-@st.cache_data(ttl=1800)
-def bulten_ve_tum_oranlari_cek(odds_key):
+# --- CANLI AKTİF LİGLERİ VE BÜLTENİ ÇEKME ---
+@st.cache_data(ttl=3600)
+def aktif_ligleri_getir():
     if not ODDS_API_KEY:
-        return []
+        return {}, "ODDS_API_KEY bulunamadı! Secrets ayarlarını kontrol edin."
+    url = "https://api.the-odds-api.com/v4/sports/"
+    try:
+        r = requests.get(url, params={"apiKey": ODDS_API_KEY}, timeout=10)
+        if r.status_code != 200:
+            return {}, f"API Hatası ({r.status_code}): {r.text}"
+        veriler = r.json()
+        # Sadece Futbol, Basketbol, Buz Hokeyi ve Tenis aktif liglerini filtrele
+        ilgili_gruplar = ("Soccer", "Basketball", "Ice Hockey", "Tennis")
+        lig_sozlugu = {}
+        for item in veriler:
+            if item.get("group") in ilgili_gruplar and not item.get("has_outrights", False):
+                etiket = f"[{item['group']}] {item['title']}"
+                lig_sozlugu[etiket] = item["key"]
+        return lig_sozlugu, None
+    except Exception as e:
+        return {}, f"Bağlantı Hatası: {str(e)}"
+
+def bulten_ve_oranlari_cek(odds_key):
+    if not ODDS_API_KEY:
+        return [], "ODDS_API_KEY tanımlı değil."
     url = f"https://api.the-odds-api.com/v4/sports/{odds_key}/odds/"
+    # Ücretsiz planda en sorunsuz ve az kota harcayan yapı: h2h,totals
     params = {
         "apiKey": ODDS_API_KEY,
         "regions": "eu",
-        "markets": "h2h,spreads,totals",
+        "markets": "h2h,totals",
         "oddsFormat": "decimal"
     }
     try:
         r = requests.get(url, params=params, timeout=12)
+        kalan_kota = r.headers.get("x-requests-remaining", "Bilinmiyor")
         if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return []
+            return r.json(), f"Kalan Aylık API Kredisi: {kalan_kota}"
+        else:
+            return [], f"Odds API Hatası ({r.status_code}): {r.text}"
+    except Exception as e:
+        return [], f"İstek Hatası: {str(e)}"
 
 def tum_marketleri_ayristir(bookmakers):
     pinnacle = next((b for b in bookmakers if b["key"] == "pinnacle"), bookmakers[0] if bookmakers else None)
@@ -180,24 +188,36 @@ def tum_marketleri_ayristir(bookmakers):
             sonuc["totals"] = {f"{o['name']} {o.get('point', '')}": o["price"] for o in m.get("outcomes", [])}
     return sonuc
 
-def api_sports_derin_veri_cek(spor_tipi, league_id, ev_adi, dep_adi):
-    if not SPORTS_API_KEY or spor_tipi != "football" or league_id == 0:
+def api_sports_derin_veri_cek(spor_etiket, ev_adi, dep_adi):
+    if not SPORTS_API_KEY or "Soccer" not in spor_etiket:
         return None
     headers = {"x-apisports-key": SPORTS_API_KEY}
-    sezon = 2026
     ozet = []
     for takim in [ev_adi, dep_adi]:
         try:
             r_team = requests.get("https://v3.football.api-sports.io/teams", headers=headers, params={"search": takim.split()[0]}, timeout=8)
             if r_team.status_code == 200 and r_team.json().get("response"):
                 t_id = r_team.json()["response"][0]["team"]["id"]
-                r_stat = requests.get("https://v3.football.api-sports.io/teams/statistics", headers=headers, params={"league": league_id, "season": sezon, "team": t_id}, timeout=8)
+                r_stat = requests.get("https://v3.football.api-sports.io/fixtures", headers=headers, params={"team": t_id, "last": 10}, timeout=8)
                 if r_stat.status_code == 200 and r_stat.json().get("response"):
-                    st_data = r_stat.json()["response"]
-                    form = st_data.get("form", "Bilinmiyor")[-8:]
-                    gf_avg = st_data.get("goals", {}).get("for", {}).get("average", {}).get("total", "1.3")
-                    ga_avg = st_data.get("goals", {}).get("against", {}).get("average", {}).get("total", "1.2")
-                    ozet.append({"takim": takim, "form": form, "atilan_ort": float(gf_avg), "yenilen_ort": float(ga_avg)})
+                    maclar = r_stat.json()["response"]
+                    atilan, yenilen, sayac = 0, 0, 0
+                    for mx in maclar:
+                        if mx["fixture"]["status"]["short"] == "FT":
+                            is_home = mx["teams"]["home"]["id"] == t_id
+                            g_for = mx["goals"]["home"] if is_home else mx["goals"]["away"]
+                            g_ag = mx["goals"]["away"] if is_home else mx["goals"]["home"]
+                            if g_for is not None and g_ag is not None:
+                                atilan += g_for
+                                yenilen += g_ag
+                                sayac += 1
+                    if sayac > 0:
+                        ozet.append({
+                            "takim": takim,
+                            "mac_sayisi": sayac,
+                            "atilan_ort": round(atilan / sayac, 2),
+                            "yenilen_ort": round(yenilen / sayac, 2)
+                        })
         except Exception:
             continue
     return ozet if len(ozet) == 2 else None
@@ -230,7 +250,7 @@ def analist_karne_getir(analist_id):
         "gecmis_df": df.sort_values(by="id", ascending=False)
     }
 
-# --- 7 ANALİSTLİ SENDİKA MOTORU (STRUCTURED JSON ÇIKTILI) ---
+# --- 7 ANALİSTLİ SENDİKA MOTORU ---
 def sendika_7_analist_calistir(spor, ev, dep, marketler, hedef_oranlar_metni, api_ozet, poisson_sonuc):
     if not GEMINI_API_KEY:
         return None, "GEMINI_API_KEY eksik."
@@ -258,7 +278,7 @@ def sendika_7_analist_calistir(spor, ev, dep, marketler, hedef_oranlar_metni, ap
       * Handikap/Spread: {marketler.get('spreads')} -> Marjsız Olasılık: {spr_marjsiz} (Vig: %{spr_vig})
       * Toplam Gol/Sayı (Totals): {marketler.get('totals')} -> Marjsız Olasılık: {tot_marjsiz} (Vig: %{tot_vig})
     - Kullanıcının Oynayabileceği Hedef/İddaa Oranları: {hedef_oranlar_metni}
-    - Sezon İstatistik API Özeti: {api_ozet if api_ozet else 'Canlı web aramasından çekilecek'}
+    - Son 10 Maç İstatistik API Özeti: {api_ozet if api_ozet else 'Canlı web aramasından çekilecek'}
     - Matematiksel Poisson Modeli: {poisson_sonuc if poisson_sonuc else 'Branş bazlı xG/Tempo/Elo modelini web verisiyle kur'}
 
     GÖREVİN:
@@ -333,30 +353,37 @@ sekme1, sekme2, sekme3, sekme4 = st.tabs([
 # --- SEKME 1: BÜLTEN ---
 with sekme1:
     st.subheader("Küresel Keskin Büro Bülteni ve Marjsız Market Dağılımı")
-    secilen_lig = st.selectbox("Branş / Lig Seçin", list(SPOR_HARITASI.keys()))
+    ligler_dict, lig_hata = aktif_ligleri_getir()
     
-    if st.button("🔄 Bülteni ve Tüm Market Oranlarını Çek", type="primary"):
-        with st.spinner("Pinnacle ve küresel bürolardan H2H, Handikap ve Alt/Üst verileri çekiliyor..."):
-            maclar = bulten_ve_tum_oranlari_cek(SPOR_HARITASI[secilen_lig]["odds_key"])
-            if not maclar:
-                st.warning("Bu lig için şu an aktif bülten bulunamadı. '4️⃣ Manuel Maç' sekmesinden istediğiniz maçı girebilirsiniz.")
-            else:
-                st.session_state["aktif_maclar"] = maclar
-                st.session_state["aktif_spor"] = secilen_lig
+    if lig_hata:
+        st.error(lig_hata)
+    elif not ligler_dict:
+        st.warning("Aktif lig listesi şu an boş döndü.")
+    else:
+        secilen_lig_etiket = st.selectbox("Şu An Bülteni Açık Olan Branş / Lig Seçin", list(ligler_dict.keys()))
+        
+        if st.button("🔄 Seçili Ligin Maçlarını ve Oranlarını Çek", type="primary"):
+            with st.spinner("Küresel bürolardan canlı oranlar çekiliyor..."):
+                maclar, bilgi_mesaji = bulten_ve_oranlari_cek(ligler_dict[secilen_lig_etiket])
+                if not maclar:
+                    st.warning(f"Bu ligde şu an maç bulunamadı veya API mesajı: {bilgi_mesaji}")
+                else:
+                    st.success(f"{len(maclar)} maç bulundu! ({bilgi_mesaji})")
+                    st.session_state["aktif_maclar"] = maclar
+                    st.session_state["aktif_spor"] = secilen_lig_etiket
 
     if "aktif_maclar" in st.session_state:
-        for idx, m in enumerate(st.session_state["aktif_maclar"][:15]):
+        for idx, m in enumerate(st.session_state["aktif_maclar"][:20]):
             ev = m.get("home_team", "")
             dep = m.get("away_team", "")
             marketler = tum_marketleri_ayristir(m.get("bookmakers", []))
             h2h_marjsiz, h2h_vig = marjsiz_olasilik_hesapla(marketler["h2h"])
 
             with st.expander(f"🏟️ {ev} vs {dep}  |  Büro: {marketler['buro']} (Vig: %{h2h_vig})"):
-                c1, c2, c3 = st.columns(3)
+                c1, c2 = st.columns(2)
                 c1.write(f"**Taraf (H2H):** {marketler['h2h']}")
                 c1.caption(f"Marjsız: {h2h_marjsiz}")
-                c2.write(f"**Handikap:** {marketler['spreads']}")
-                c3.write(f"**Alt / Üst:** {marketler['totals']}")
+                c2.write(f"**Alt / Üst:** {marketler['totals']}")
                 
                 if st.button("7 Analiste Gönder (Sendika Odası) ➡️", key=f"sendika_btn_{idx}"):
                     st.session_state["secili_mac"] = {
@@ -389,8 +416,7 @@ with sekme2:
 
         if st.button("🚀 7 Analisti Eşzamanlı Çalıştır (Derin Tarama)", type="primary"):
             with st.spinner("7 analist kendi ekollerine göre canlı istatistikleri, sakatlıkları ve tüm oran marketlerini denetliyor..."):
-                lig_bilgi = SPOR_HARITASI.get(sm["spor"], {"api_sport": "football", "league_id": 0})
-                api_ozet = api_sports_derin_veri_cek(lig_bilgi["api_sport"], lig_bilgi["league_id"], sm["ev"], sm["dep"])
+                api_ozet = api_sports_derin_veri_cek(sm["spor"], sm["ev"], sm["dep"])
                 
                 poisson_sonuc = None
                 if api_ozet:
@@ -538,7 +564,7 @@ with sekme3:
 # --- SEKME 4: MANUEL MAÇ & ÖZEL ORAN GİRİŞİ ---
 with sekme4:
     st.subheader("✍️ Manuel Maç & Çoklu Market Girişi (Tüm Branşlar & Alt Ligler)")
-    m_spor = st.selectbox("Branş Seçin", ["Futbol", "NHL (Buz Hokeyi)", "Basketbol (NBA/Euroleague)", "Tenis (ATP/WTA)"], key="m_spor_v3")
+    m_spor = st.selectbox("Branş Seçin", ["Soccer (Futbol)", "Ice Hockey (NHL)", "Basketball (NBA/Euroleague)", "Tennis (ATP/WTA)"], key="m_spor_v3")
     col_t1, col_t2 = st.columns(2)
     with col_t1:
         m_ev = st.text_input("Ev Sahibi / 1. Oyuncu")
