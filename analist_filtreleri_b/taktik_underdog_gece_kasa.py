@@ -7,29 +7,57 @@ class TaktikUnderdogGeceKasaFiltresi:
     """
     B-Grubu Uzman Analist Eleme Algoritmaları:
     4. Selim 'Taktik': Dinlenme günü yorgunluğu, kadro eksikleri ve iç/dış split analizi
-    5. Bora 'Underdog': Yüksek oranlı (+2.25) asimetrik değer ve Shin insider avcısı
+    5. Bora 'Underdog': Yüksek oranlı (+2.15) asimetrik değer ve Shin insider avcısı
     6. Kaan 'Buzul': 23:45–08:45 TSİ gece seansı, NHL Puckline ve geç bülten uzmanı
-    7. Hakan 'Kasa': %68+ olasılıklı, düşük entropili kurumsal banker portföy yöneticisi
+    7. Hakan 'Kasa': %64+ olasılıklı, düşük entropili kurumsal banker portföy yöneticisi
     """
 
     @staticmethod
+    def _piyasa_iddaa_orani_hesapla(
+        mac: Dict,
+        tercih: str,
+        model_olasilik: float,
+        edge_yuzde_sinyali: float
+    ) -> float:
+        """
+        Modelin tespit ettiği saha/piyasa kenarını ayrıştırarak gerçekçi TR İddaa
+        piyasa fiyatını hesaplar.
+        """
+        retail_ms = mac.get("retail_ms", {})
+        sharp_ms = mac.get("sharp_ms", {})
+
+        if tercih in retail_ms and float(retail_ms[tercih]) > 1.05:
+            return round(max(1.12, float(retail_ms[tercih]) * 0.945), 2)
+
+        if tercih in sharp_ms and float(sharp_ms[tercih]) > 1.05:
+            return round(max(1.12, float(sharp_ms[tercih]) * 0.935), 2)
+
+        goreceli_kenar = max(0.0, min(0.25, edge_yuzde_sinyali / 100.0))
+        piyasa_olasilik = max(0.04, min(0.94, model_olasilik / (1.0 + goreceli_kenar)))
+        adil_oran = 1.0 / piyasa_olasilik
+        return round(max(1.12, adil_oran * 0.935), 2)
+
+    @classmethod
     def _standart_degerlendir(
+        cls,
         analist: Dict,
         mac: Dict,
         tercih: str,
         model_olasilik: float,
         market_tipi: str,
         teknik_not: str,
+        edge_sinyali: float = 0.0,
         ek_skor: float = 0.0
     ) -> Optional[Dict]:
         """Analist oran, olasılık ve pozitif EV sınırlarına göre adayı doğrular."""
         if model_olasilik < analist["min_olasilik"]:
             return None
 
-        iddaa_oran = PiyasaOlasilikMotoru.tr_iddaa_oran_kalibre_et(
-            gercek_olasilik=model_olasilik,
-            sport_key=mac["sport_key"],
-            market_tipi=market_tipi
+        iddaa_oran = cls._piyasa_iddaa_orani_hesapla(
+            mac=mac,
+            tercih=tercih,
+            model_olasilik=model_olasilik,
+            edge_yuzde_sinyali=edge_sinyali
         )
 
         if not (analist["min_oran"] <= iddaa_oran <= analist["max_oran"]):
@@ -87,31 +115,35 @@ class TaktikUnderdogGeceKasaFiltresi:
             dep_sak = int(dv.get("dep_sakat_sayisi", 1))
             taktik_kod = dv.get("taktik_profil", {}).get("kod", "DENGELI_TAKTIK")
 
-            aday_tercihler: List[Tuple[str, float, str]] = []
-            if (ev_din - dep_din) >= 2 or (dep_sak - ev_sak) >= 2:
-                aday_tercihler.append(("MS 1", 2.2, "Ev sahibi dinlenme/kadro avantajı"))
-                aday_tercihler.append(("1-X ÇŞ", 1.5, "Ev sahibi yenilmezlik taktik koruması"))
-            if (dep_din - ev_din) >= 2 or (ev_sak - dep_sak) >= 2:
-                aday_tercihler.append(("MS 2", 2.2, "Deplasman dinlenme/kadro avantajı"))
-                aday_tercihler.append(("X-2 ÇŞ", 1.5, "Deplasman yenilmezlik taktik koruması"))
+            aday_tercihler: List[Tuple[str, float, float, str]] = []
+            ev_avantaj = max(0, (ev_din - dep_din)) + max(0, (dep_sak - ev_sak))
+            dep_avantaj = max(0, (dep_din - ev_din)) + max(0, (ev_sak - dep_sak))
+
+            if ev_avantaj >= 2:
+                aday_tercihler.append(("MS 1", ev_avantaj * 3.8, 2.2, "Ev sahibi dinlenme/kadro avantajı"))
+                aday_tercihler.append(("1-X ÇŞ", ev_avantaj * 3.2, 1.5, "Ev sahibi yenilmezlik taktik koruması"))
+            if dep_avantaj >= 2:
+                aday_tercihler.append(("MS 2", dep_avantaj * 3.8, 2.2, "Deplasman dinlenme/kadro avantajı"))
+                aday_tercihler.append(("X-2 ÇŞ", dep_avantaj * 3.2, 1.5, "Deplasman yenilmezlik taktik koruması"))
             if taktik_kod == "YUKSEK_TEMPO_GECIS":
-                aday_tercihler.append(("KG Var", 1.9, "Yüksek tempo geçiş oyunu eşleşmesi"))
-                aday_tercihler.append(("2.5 Üst", 1.8, "Açık geçiş temposu gol beklentisi"))
+                aday_tercihler.append(("KG Var", 11.5, 1.9, "Yüksek tempo geçiş oyunu eşleşmesi"))
+                aday_tercihler.append(("2.5 Üst", 11.0, 1.8, "Açık geçiş temposu gol beklentisi"))
             elif taktik_kod == "KAPALI_SAVUNMA_BLOK":
-                aday_tercihler.append(("2.5 Alt", 1.9, "Düşük blok kapalı savunma satrancı"))
+                aday_tercihler.append(("2.5 Alt", 11.5, 1.9, "Düşük blok kapalı savunma satrancı"))
 
             if not aday_tercihler:
-                aday_tercihler = [("1-X ÇŞ", 0.5, "İç saha split dengesi"), ("2.5 Üst", 0.5, "Split gol projeksiyonu")]
+                continue
 
             en_iyi_mac = None
-            for tercih, bonus, sebep in aday_tercihler:
+            for tercih, edge_sinyal, bonus, sebep in aday_tercihler:
                 p_model = float(olas.get(tercih, 0.0))
                 teknik = (
                     f"{sebep} | Dinlenme: {ev_din}g vs {dep_din}g | "
                     f"Eksik: {ev_sak} vs {dep_sak} | Form: {dv.get('ev_form_puani')}-{dv.get('dep_form_puani')}"
                 )
                 paket = cls._standart_degerlendir(
-                    analist, m, tercih, p_model, "ana", teknik, ek_skor=bonus
+                    analist, m, tercih, p_model, "ana", teknik,
+                    edge_sinyali=edge_sinyal, ek_skor=bonus
                 )
                 if paket:
                     if en_yuksek_ev is None or paket["ev_yuzde"] > en_yuksek_ev:
@@ -129,7 +161,7 @@ class TaktikUnderdogGeceKasaFiltresi:
     def bora_underdog_filtrele(cls, maclar: List[Dict]) -> Tuple[List[Dict], Optional[float]]:
         """
         Bora 'Underdog': Halkın favori yanlılığı nedeniyle aşırı fiyatlanmış
-        2.25+ oranlı sürpriz ve handikap fırsatlarını (+%4.2 EV eşiğiyle) seçer.
+        2.15+ oranlı sürpriz ve handikap fırsatlarını (+%3.2 EV eşiğiyle) seçer.
         """
         analist = AnalistKarakterYoneticisi.analist_bul("bora_underdog")
         if not analist:
@@ -146,6 +178,10 @@ class TaktikUnderdogGeceKasaFiltresi:
             mat = m.get("matematik", {})
             olas = mat.get("olasiliklar", {})
             shin_z = float(mat.get("shin_z", 0.0))
+            steam_fark = float(m.get("steam_endeksi", {}).get("en_yuksek_steam", 0.0))
+
+            if shin_z < 0.012 and steam_fark < 0.9:
+                continue
 
             en_iyi_mac = None
             for mkt in hedef_marketler:
@@ -154,12 +190,14 @@ class TaktikUnderdogGeceKasaFiltresi:
                     continue
 
                 mkt_tip = "kombine" if "ve" in mkt else "ana"
+                edge_sinyal = (shin_z * 320.0) + (steam_fark * 4.0)
                 teknik = (
                     f"Asimetrik Değer Taraması | Shin Insider Z: {shin_z} | "
                     f"Entropi: {mat.get('piyasa_entropi', 95)}"
                 )
                 paket = cls._standart_degerlendir(
-                    analist, m, mkt, p_model, mkt_tip, teknik, ek_skor=(shin_z * 25.0)
+                    analist, m, mkt, p_model, mkt_tip, teknik,
+                    edge_sinyali=edge_sinyal, ek_skor=(shin_z * 25.0)
                 )
                 if paket:
                     if en_yuksek_ev is None or paket["ev_yuzde"] > en_yuksek_ev:
@@ -190,7 +228,11 @@ class TaktikUnderdogGeceKasaFiltresi:
             if not AnalistKarakterYoneticisi.brans_uygun_mu(analist, m["brans"]):
                 continue
 
-            olas = m.get("matematik", {}).get("olasiliklar", {})
+            mat = m.get("matematik", {})
+            olas = mat.get("olasiliklar", {})
+            toplam_proj = float(mat.get("toplam_xg", 5.8))
+            barem = float(mat.get("toplam_barem", 5.5))
+            steam_fark = float(m.get("steam_endeksi", {}).get("en_yuksek_steam", 0.0))
             brans_bonusu = 2.8 if m["brans"] == "buz_hokeyi" else 0.4
 
             en_iyi_mac = None
@@ -199,12 +241,14 @@ class TaktikUnderdogGeceKasaFiltresi:
                 if p_model < analist["min_olasilik"]:
                     continue
 
+                edge_sinyal = (abs(toplam_proj - barem) * 14.0) + (steam_fark * 4.5)
                 teknik = (
                     f"Gece Vardiya ({m['saat_tr']} TSİ) | Branş: {m['brans'].upper()} | "
                     f"Likidite: {m.get('likidite', {}).get('likidite_skoru', 65)}"
                 )
                 paket = cls._standart_degerlendir(
-                    analist, m, mkt, p_model, "ana", teknik, ek_skor=brans_bonusu
+                    analist, m, mkt, p_model, "ana", teknik,
+                    edge_sinyali=edge_sinyal, ek_skor=brans_bonusu
                 )
                 if paket:
                     if en_yuksek_ev is None or paket["ev_yuzde"] > en_yuksek_ev:
@@ -221,7 +265,7 @@ class TaktikUnderdogGeceKasaFiltresi:
     @classmethod
     def hakan_kasa_filtrele(cls, maclar: List[Dict]) -> Tuple[List[Dict], Optional[float]]:
         """
-        Hakan 'Kasa': %68+ gerçekleşme olasılıklı, düşük entropili (<=88) ve
+        Hakan 'Kasa': %64+ gerçekleşme olasılıklı, düşük entropili (<=91) ve
         yüksek likiditeli maksimum 2 maçlık ana kasa kuponu oluşturur.
         """
         analist = AnalistKarakterYoneticisi.analist_bul("hakan_kasa")
@@ -245,18 +289,21 @@ class TaktikUnderdogGeceKasaFiltresi:
                 continue
 
             olas = m.get("matematik", {}).get("olasiliklar", {})
+            steam_fark = float(m.get("steam_endeksi", {}).get("en_yuksek_steam", 0.0))
             en_iyi_mac = None
             for mkt in guvenli_marketler:
                 p_model = float(olas.get(mkt, 0.0))
                 if p_model < analist["min_olasilik"]:
                     continue
 
+                edge_sinyal = ((p_model - 0.60) * 42.0) + (steam_fark * 3.5)
                 teknik = (
                     f"Kurumsal Koruma | Olasılık: %{round(p_model*100, 1)} | "
                     f"Entropi: {entropi} | Likidite: {likidite_skor}"
                 )
                 paket = cls._standart_degerlendir(
-                    analist, m, mkt, p_model, "ana", teknik, ek_skor=(p_model * 8.0)
+                    analist, m, mkt, p_model, "ana", teknik,
+                    edge_sinyali=edge_sinyal, ek_skor=(p_model * 8.0)
                 )
                 if paket:
                     if en_yuksek_ev is None or paket["ev_yuzde"] > en_yuksek_ev:
