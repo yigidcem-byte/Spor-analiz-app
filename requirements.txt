@@ -1,4 +1,6 @@
 streamlit
 requests
-google-genai
 pandas
+numpy
+plotly
+google-genai
