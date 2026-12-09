@@ -1,361 +1,255 @@
 import streamlit as st
-import requests
-import sqlite3
-import json
+import pandas as pd
+import plotly.express as px
 from datetime import datetime
-from google import genai
-from google.genai import types
+from cekirdek.ayarlar_ve_sabitler import TR_SAAT_DILIMI, ZamanVeLigYoneticisi
+from veri_toplayici.odds_api_istemci import KureselVeriToplayici
+from kasa_yonetimi.kelly_ve_stake20 import KasaVeRiskYoneticisi
+from rapor_sentezleyici.derin_analiz_yazari import DerinAnalizSentezleyici
+from veritabani_katmani.portfoy_ve_karne import PortfoyVeKarneVeritabani
+from analist_cekirdek.karakter_tanimlari import ANALIST_KADROSU
+from arayuz_terminal.mobil_kart_ui import MobilTerminalArayuzu
 
-# ==============================================================================
-# 1. MOBİL / IPAD UYGULAMA GÖRÜNÜMÜ
-# ==============================================================================
+
 st.set_page_config(
-    page_title="BetQuant AI • 7 Analist",
-    page_icon="🎯",
-    layout="centered",
+    page_title="BetQuant AI • 7 Analist Terminali",
+    page_icon="📊",
+    layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-CSS_STIL = (
-    "<style>"
-    "@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap');"
-    "#MainMenu, footer, header {visibility: hidden;}"
-    ".block-container {max-width: 540px !important; padding: 1.2rem 1rem 3rem 1rem !important;}"
-    ".stApp {background-color: #090B10; color: #F3F4F6; font-family: 'Plus Jakarta Sans', sans-serif;}"
-    ".app-topbar {display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: #121620; border: 1px solid #1F2633; border-radius: 16px; margin-bottom: 16px;}"
-    ".app-logo {font-weight: 800; font-size: 1.1rem; letter-spacing: -0.02em; color: #FFFFFF;}"
-    ".app-badge {font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; background: rgba(16, 185, 129, 0.14); color: #34D399; padding: 4px 10px; border-radius: 99px; border: 1px solid rgba(16, 185, 129, 0.3);}"
-    ".consensus-box {background: linear-gradient(145deg, #131926 0%, #0E131D 100%); border: 1px solid #263147; border-radius: 18px; padding: 18px; margin: 14px 0 18px 0; box-shadow: 0 8px 24px rgba(0,0,0,0.35);}"
-    ".consensus-tag {font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #60A5FA; margin-bottom: 6px;}"
-    ".consensus-pick {font-size: 1.25rem; font-weight: 800; color: #FFFFFF; margin-bottom: 8px;}"
-    ".consensus-meta {display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;}"
-    ".meta-chip {font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; padding: 4px 10px; border-radius: 8px; background: #1B2333; color: #E5E7EB; border: 1px solid #2D3748;}"
-    ".meta-chip-green {background: rgba(16, 185, 129, 0.15); color: #34D399; border-color: rgba(16, 185, 129, 0.35);}"
-    ".analyst-card {background: #121620; border: 1px solid #1E2533; border-radius: 16px; padding: 15px 16px; margin-bottom: 12px;}"
-    ".analyst-top {display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px;}"
-    ".analyst-name {font-weight: 700; font-size: 0.95rem; color: #F9FAFB;}"
-    ".analyst-spec {font-size: 0.74rem; color: #9CA3AF; margin-top: 2px;}"
-    ".pick-row {display: flex; justify-content: space-between; align-items: center; background: #0B0E14; border: 1px solid #1C2331; border-radius: 12px; padding: 10px 12px; margin-bottom: 9px;}"
-    ".pick-text {font-weight: 700; font-size: 0.92rem; color: #FFFFFF;}"
-    ".pick-pass {font-weight: 700; font-size: 0.88rem; color: #F87171;}"
-    ".odds-stake {font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; font-weight: 700; padding: 4px 9px; border-radius: 8px; background: rgba(59, 130, 246, 0.16); color: #60A5FA; border: 1px solid rgba(59, 130, 246, 0.35);}"
-    ".odds-stake-high {background: rgba(16, 185, 129, 0.16); color: #34D399; border-color: rgba(16, 185, 129, 0.35);}"
-    ".odds-stake-pass {background: rgba(239, 68, 68, 0.12); color: #F87171; border-color: rgba(239, 68, 68, 0.25);}"
-    ".analyst-note {font-size: 0.82rem; color: #D1D5DB; line-height: 1.45;}"
-    ".stSelectbox > div > div {background-color: #121620 !important; border: 1px solid #242C3D !important; border-radius: 12px !important; color: #FFFFFF !important;}"
-    ".stButton > button {border-radius: 14px !important; height: 48px !important; font-weight: 700 !important; font-size: 0.95rem !important; background: linear-gradient(90deg, #2563EB 0%, #1D4ED8 100%) !important; border: none !important; color: white !important; box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35) !important;}"
-    ".stTabs [data-baseweb='tab-list'] {background-color: #121620; padding: 5px; border-radius: 14px; border: 1px solid #1F2633; justify-content: space-between;}"
-    ".stTabs [data-baseweb='tab'] {border-radius: 10px; font-size: 0.82rem; font-weight: 600; padding: 6px 12px; color: #9CA3AF;}"
-    ".stTabs [aria-selected='true'] {background-color: #1E2638 !important; color: #FFFFFF !important;}"
-    "</style>"
-)
-st.markdown(CSS_STIL, unsafe_allow_html=True)
+MobilTerminalArayuzu.sayfa_stili_yukle()
+db = PortfoyVeKarneVeritabani()
 
-# ==============================================================================
-# 2. 7 UZMAN ANALİST TANIMLARI
-# ==============================================================================
-ANALISTLER = [
-    {"id": "xg_model", "ad": "1. İstatistik & xG Modeli", "uzmanlik": "Gol/sayı beklentisi, şut kalitesi ve form analizi"},
-    {"id": "odds_value", "ad": "2. Oran & Değer (Value) Analisti", "uzmanlik": "Küresel piyasa vs TR İddaa oran farkı ve marj analizi"},
-    {"id": "squad_news", "ad": "3. Kadro & Taktik Analisti", "uzmanlik": "Oyun yapısı, rotasyon, diziliş ve eşleşme üstünlüğü"},
-    {"id": "totals_guru", "ad": "4. Alt/Üst & KG Uzmanı", "uzmanlik": "Maç temposu, gol/sayı baremleri ve karşılıklı gol"},
-    {"id": "handicap_pro", "ad": "5. Handikap & Skor Farkı Analisti", "uzmanlik": "TR İddaa H1/H0/H2 ve fark marjı beklentisi"},
-    {"id": "motivation", "ad": "6. Motivasyon & İç/Dış Saha Analisti", "uzmanlik": "Fikstür yoğunluğu, hedef baskısı ve saha avantajı"},
-    {"id": "risk_chief", "ad": "7. Baş Risk Denetçisi", "uzmanlik": "Sürpriz riski kontrolü ve nihai Stake onayı"}
-]
 
-# ==============================================================================
-# 3. VERİTABANI VE API BAĞLANTILARI
-# ==============================================================================
-def init_db():
-    conn = sqlite3.connect("mobile_quant_v2.db", check_same_thread=False)
-    c = conn.cursor()
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS kayitlar ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "tarih TEXT, mac TEXT, analist TEXT, tercih TEXT, "
-        "iddaa_oran REAL, stake INTEGER, yorum TEXT, durum TEXT DEFAULT 'Bekliyor')"
-    )
-    conn.commit()
-    return conn
-
-conn = init_db()
-
-ODDS_API_KEY = st.secrets.get("ODDS_API_KEY", "")
-SPORTS_API_KEY = st.secrets.get("SPORTS_API_KEY", "")
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
-
-@st.cache_data(ttl=1800)
-def getir_sporlar(api_key):
-    r = requests.get(f"https://api.the-odds-api.com/v4/sports/?apiKey={api_key}", timeout=15)
-    if r.status_code != 200:
-        return None, f"Bülten bağlantı hatası ({r.status_code})"
-    return r.json(), None
-
-@st.cache_data(ttl=600)
-def getir_maclar(api_key, sport_key):
-    url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
-    params = {"apiKey": api_key, "regions": "eu,us", "markets": "h2h,spreads,totals", "oddsFormat": "decimal"}
-    r = requests.get(url, params=params, timeout=15)
-    if r.status_code != 200:
-        return None, f"Maç listesi alınamadı ({r.status_code})"
-    return r.json(), None
-
-@st.cache_data(ttl=1800)
-def getir_takim_form_verisi(ev_takim, dep_takim, sports_key):
-    if not sports_key:
-        return "Ek form verisi aktif değil."
+def gizli_anahtar_al(anahtar_adi: str) -> str:
     try:
-        headers = {"x-apisports-key": sports_key}
-        ozetler = []
-        for takim in [ev_takim, dep_takim]:
-            r = requests.get(
-                "https://v3.football.api-sports.io/teams",
-                headers=headers,
-                params={"search": takim.split()[0]},
-                timeout=8
-            )
-            if r.status_code == 200:
-                data = r.json().get("response", [])
-                if data:
-                    t_id = data[0]["team"]["id"]
-                    t_ad = data[0]["team"]["name"]
-                    f_req = requests.get(
-                        "https://v3.football.api-sports.io/fixtures",
-                        headers=headers,
-                        params={"team": t_id, "last": 5},
-                        timeout=8
-                    )
-                    if f_req.status_code == 200:
-                        maclar = f_req.json().get("response", [])
-                        skorlar = [
-                            f"{m['teams']['home']['name']} {m['goals']['home']}-{m['goals']['away']} {m['teams']['away']['name']}"
-                            for m in maclar if m['goals']['home'] is not None
-                        ]
-                        if skorlar:
-                            ozetler.append(f"{t_ad} Son 5 Maç: {', '.join(skorlar)}")
-        return " | ".join(ozetler) if ozetler else "Güncel piyasa oranları baz alındı."
+        return str(st.secrets.get(anahtar_adi, ""))
     except Exception:
-        return "Güncel piyasa oranları baz alındı."
+        return ""
 
-def analiz_yap_7_analist(mac_adi, lig_adi, piyasa_verisi, form_verisi):
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    analist_listesi_str = "\n".join([f"- {a['ad']} ({a['uzmanlik']})" for a in ANALISTLER])
 
-    prompt = (
-        f"Sen 7 bağımsız spor analistinden oluşan profesyonel bir tahmin ekibini yönetiyorsun.\n"
-        f"Görevin: Seçilen maçın küresel piyasa oranlarını (marjsız gerçek olasılıkları) ve takım istatistiklerini analiz ederek "
-        f"7 analistin her biri için net bir Türkiye İddaa tercihi, gerçekçi TR İddaa oranı ve 1-10 arası Stake önerisi üretmektir.\n\n"
-        f"MAÇ: {mac_adi} ({lig_adi})\n"
-        f"KÜRESEL BÜRO ORANLARI: {piyasa_verisi}\n"
-        f"TAKIM İSTATİSTİK / SON FORM VERİSİ: {form_verisi}\n\n"
-        f"7 ANALİST:\n{analist_listesi_str}\n\n"
-        f"KURALLAR:\n"
-        f"1. SADECE Türkiye İddaa bülteninde olan marketleri öner: MS 1, MS 0, MS 2, 1-X ÇŞ, 1-2 ÇŞ, X-2 ÇŞ, Handikaplı MS (H1/H0/H2), 1.5 Üst, 2.5 Üst, 2.5 Alt, 3.5 Üst, KG Var, KG Yok, İY 0.5 Üst veya Basketbol MS 1 / MS 2 / Handikaplı MS / Toplam Sayı Alt-Üst.\n"
-        f"2. ASLA Asya Handikap veya yabancı terimler kullanma.\n"
-        f"3. Küresel piyasa oranlarına TR İddaa marjını (~%10-12 düşüş) uygulayarak iddaa_oran alanına gerçekçi Türkiye İddaa oranını yaz.\n"
-        f"4. stake alanı 1 ile 10 arasında tam sayıdır (Değer yoksa tercihe PAS, stake değerine 0 yaz).\n"
-        f"5. Yanıtı SADECE geçerli JSON formatında döndür:\n"
-        f'{{"ortak_karar": {{"ana_tercih": "KG Var", "tahmini_iddaa_orani": 1.68, "ortalama_stake": 7, "ozet": "Kısa özet"}}, '
-        f'"analistler": [{{"ad": "1. İstatistik & xG Modeli", "uzmanlik": "Gol beklentisi", "tercih": "2.5 Üst", "iddaa_oran": 1.72, "stake": 7, "yorum": "Kısa gerekçe"}}]}}'
+with st.sidebar:
+    st.markdown("### Terminal & API Bağlantıları")
+    odds_api_key = st.text_input(
+        "The Odds API Key",
+        value=gizli_anahtar_al("ODDS_API_KEY"),
+        type="password"
     )
-
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.2)
+    sports_api_key = st.text_input(
+        "API-Sports Key (Opsiyonel)",
+        value=gizli_anahtar_al("SPORTS_API_KEY"),
+        type="password"
     )
-    
-    txt = response.text.strip()
-    if txt.startswith("```json"):
-        txt = txt[7:]
-    if txt.startswith("```"):
-        txt = txt[3:]
-    if txt.endswith("```"):
-        txt = txt[:-3]
-    return json.loads(txt.strip())
+    gemini_api_key = st.text_input(
+        "Gemini API Key (Opsiyonel)",
+        value=gizli_anahtar_al("GEMINI_API_KEY"),
+        type="password"
+    )
+    maks_lig = st.slider(
+        "Taranacak Öncelikli Lig Sayısı",
+        min_value=6,
+        max_value=22,
+        value=12
+    )
+    st.markdown("---")
+    st.caption("Gündüz Kuşağı: 09:00 – 23:00 TSİ")
+    st.caption("Gece Kuşağı: 23:45 – 08:45 TSİ")
+    st.caption("Mimari: 15 Modüllü Kantitatif Motor")
 
-# ==============================================================================
-# 4. MOBİL ÜST BAR & SEKMELER
-# ==============================================================================
-st.markdown(
-    '<div class="app-topbar">'
-    '<div class="app-logo">🎯 BetQuant <span style="color:#3B82F6;">AI</span></div>'
-    '<div class="app-badge">● TR İDDAA • 7 ANALİST</div>'
-    '</div>',
-    unsafe_allow_html=True
+
+if "havuz" not in st.session_state:
+    st.session_state["havuz"] = {
+        "gunduz": [],
+        "gece": [],
+        "taranan_lig_sayisi": 0,
+        "hata": ""
+    }
+if "analist_raporlari" not in st.session_state:
+    st.session_state["analist_raporlari"] = []
+if "son_tarama" not in st.session_state:
+    st.session_state["son_tarama"] = "Henüz tarama yapılmadı"
+
+
+ozet_metrikler = KureselVeriToplayici.bulten_ozet_istatistikleri(st.session_state["havuz"])
+aktif_kusak_bilgi = ZamanVeLigYoneticisi.aktif_kusak_bilgisi_ver()
+
+MobilTerminalArayuzu.ust_kontrol_paneli_ciz(
+    ozet=ozet_metrikler,
+    aktif_kusak_metni=aktif_kusak_bilgi,
+    son_tarama=st.session_state["son_tarama"]
 )
 
-tab_analiz, tab_gecmis = st.tabs(["⚡ Maç Analizi", "📋 Geçmiş & Başarı"])
+col_aksiyon1, col_aksiyon2 = st.columns([2, 1])
+with col_aksiyon1:
+    tarama_tetikle = st.button(
+        "Küresel Piyasayı Tara & 7 Analisti Çalıştır",
+        type="primary",
+        use_container_width=True
+    )
+with col_aksiyon2:
+    secili_kusak = st.selectbox(
+        "Zaman Kuşağı Filtresi",
+        ["Tümü", "Gündüz (09:00–23:00)", "Gece (23:45–08:45)"],
+        label_visibility="collapsed"
+    )
 
-# ------------------------------------------------------------------------------
-# SEKME 1: DOĞRUDAN MAÇ SEÇİMİ VE 7 ANALİST ÇIKTISI
-# ------------------------------------------------------------------------------
-with tab_analiz:
-    if not ODDS_API_KEY or not GEMINI_API_KEY:
-        st.error("API anahtarları eksik. Streamlit Secrets ayarlarını kontrol edin.")
+if tarama_tetikle:
+    if not odds_api_key:
+        st.error("The Odds API anahtarı bulunamadı. Streamlit Secrets veya sol menüden anahtarı girin.")
     else:
-        sporlar, hata = getir_sporlar(ODDS_API_KEY)
-        if hata:
-            st.error(hata)
-        elif sporlar:
-            spor_secenekleri = {f"{s['title']} ({s['group']})": s["key"] for s in sporlar if s.get("active")}
-            secili_lig = st.selectbox("Lig / Turnuva", list(spor_secenekleri.keys()), label_visibility="collapsed")
-            
-            maclar, mac_hata = getir_maclar(ODDS_API_KEY, spor_secenekleri[secili_lig])
-            if mac_hata:
-                st.error(mac_hata)
-            elif not maclar:
-                st.info("Bu ligde şu an aktif bülten maçı bulunmuyor.")
-            else:
-                mac_map = {}
-                for m in maclar:
-                    ev, dep = m["home_team"], m["away_team"]
-                    saat = m["commence_time"]
-                    tarih_gun = m["commence_time"]
-                    etiket = f"{ev} - {dep}  ({tarih_gun} • {saat})"
-                    
-                    oran_ozet = {}
-                    for bm in m.get("bookmakers", [])[:3]:
-                        for mkt in bm.get("markets", []):
-                            if mkt["key"] == "h2h" and "MS" not in oran_ozet:
-                                oran_ozet["MS"] = {o["name"]: o["price"] for o in mkt["outcomes"]}
-                            elif mkt["key"] == "totals" and "Alt/Üst" not in oran_ozet:
-                                oran_ozet["Alt/Üst"] = {f"{o['name']} {o.get('point','')}": o["price"] for o in mkt["outcomes"]}
-                            elif mkt["key"] == "spreads" and "Handikap" not in oran_ozet:
-                                oran_ozet["Handikap"] = {f"{o['name']} ({o.get('point','')})": o["price"] for o in mkt["outcomes"]}
-                    mac_map[etiket] = {"ev": ev, "dep": dep, "mac": f"{ev} vs {dep}", "oranlar": oran_ozet}
-                
-                secili_mac_etiket = st.selectbox("Karşılaşma Seç", list(mac_map.keys()), label_visibility="collapsed")
-                secili_veri = mac_map[secili_mac_etiket]
-                
-                if st.button("🚀 7 Analist ile Maçı Çözümle", use_container_width=True):
-                    with st.spinner("7 analist piyasa oranlarını ve istatistikleri çözümlüyor..."):
-                        try:
-                            form_bilgisi = ""
-                            if "Soccer" in secili_lig:
-                                form_bilgisi = getir_takim_form_verisi(secili_veri["ev"], secili_veri["dep"], SPORTS_API_KEY)
-                            
-                            sonuc = analiz_yap_7_analist(
-                                secili_veri["mac"],
-                                secili_lig,
-                                json.dumps(secili_veri["oranlar"], ensure_ascii=False),
-                                form_bilgisi
-                            )
-                            st.session_state["son_analiz"] = {
-                                "mac": secili_veri["mac"],
-                                "data": sonuc
-                            }
-                            
-                            c = conn.cursor()
-                            bugun = datetime.now().strftime("%d.%m %H:%M")
-                            for a in sonuc.get("analistler", []):
-                                c.execute(
-                                    "INSERT INTO kayitlar (tarih, mac, analist, tercih, iddaa_oran, stake, yorum) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (bugun, secili_veri["mac"], a.get("ad"), a.get("tercih"), float(a.get("iddaa_oran") or 1.0), int(a.get("stake") or 0), a.get("yorum"))
-                                )
-                            conn.commit()
-                        except Exception as e:
-                            st.error(f"Analiz sırasında hata oluştu: {e}")
-
-                if "son_analiz" in st.session_state:
-                    aktif = st.session_state["son_analiz"]
-                    data = aktif["data"]
-                    ortak = data.get("ortak_karar", {})
-                    
-                    st.markdown(
-                        f'<div class="consensus-box">'
-                        f'<div class="consensus-tag">🏆 7 ANALİST ORTAK KARARI • {aktif["mac"]}</div>'
-                        f'<div class="consensus-pick">{ortak.get("ana_tercih", "PAS")}</div>'
-                        f'<div class="consensus-meta">'
-                        f'<span class="meta-chip meta-chip-green">İddaa Oran: {ortak.get("tahmini_iddaa_orani", "-")}</span>'
-                        f'<span class="meta-chip">Ortalama Stake: {ortak.get("ortalama_stake", 0)}/10</span>'
-                        f'</div>'
-                        f'<div class="analyst-note">{ortak.get("ozet", "")}</div>'
-                        f'</div>',
-                        unsafe_allow_html=True
-                    )
-                    
-                    for a in data.get("analistler", []):
-                        tercih = a.get("tercih", "PAS")
-                        oran = a.get("iddaa_oran", 1.0)
-                        stake = int(a.get("stake", 0))
-                        pas_mi = ("PAS" in tercih.upper()) or (stake == 0)
-                        
-                        if pas_mi:
-                            pill_cls = "odds-stake odds-stake-pass"
-                            sag_rozet = "PAS • 0/10"
-                            tercih_html = '<span class="pick-pass">İşlem Yok (PAS)</span>'
-                        else:
-                            pill_cls = "odds-stake odds-stake-high" if stake >= 7 else "odds-stake"
-                            sag_rozet = f"Oran: {oran} • Stake: {stake}/10"
-                            tercih_html = f'<span class="pick-text">🎯 {tercih}</span>'
-                        
-                        st.markdown(
-                            f'<div class="analyst-card">'
-                            f'<div class="analyst-top"><div>'
-                            f'<div class="analyst-name">{a.get("ad")}</div>'
-                            f'<div class="analyst-spec">{a.get("uzmanlik")}</div>'
-                            f'</div></div>'
-                            f'<div class="pick-row">{tercih_html}<span class="{pill_cls}">{sag_rozet}</span></div>'
-                            f'<div class="analyst-note">{a.get("yorum")}</div>'
-                            f'</div>',
-                            unsafe_allow_html=True
-                        )
-
-# ------------------------------------------------------------------------------
-# SEKME 2: GEÇMİŞ TAHMİNLER VE SONUÇLANDIRMA
-# ------------------------------------------------------------------------------
-with tab_gecmis:
-    c = conn.cursor()
-    c.execute("SELECT id, tarih, mac, analist, tercih, iddaa_oran, stake, durum FROM kayitlar WHERE tercih NOT LIKE '%PAS%' ORDER BY id DESC LIMIT 50")
-    rows = c.fetchall()
-    
-    if not rows:
-        st.info("Henüz kaydedilmiş aktif bir tahmin bulunmuyor.")
-    else:
-        kazanan = sum(1 for r in rows if r[7] == "Kazandı")
-        kaybeden = sum(1 for r in rows if r[7] == "Kaybetti")
-        toplam_sonuc = kazanan + kaybeden
-        yuzde = round((kazanan / toplam_sonuc * 100), 1) if toplam_sonuc > 0 else 0
-        
-        st.markdown(
-            f'<div class="consensus-box" style="margin-top:0;">'
-            f'<div class="consensus-tag">📊 PERFORMANS ÖZETİ</div>'
-            f'<div class="consensus-meta" style="margin-top:8px; margin-bottom:0;">'
-            f'<span class="meta-chip meta-chip-green">Kazanan: {kazanan}</span>'
-            f'<span class="meta-chip">Kaybeden: {kaybeden}</span>'
-            f'<span class="meta-chip">Başarı: %{yuzde}</span>'
-            f'</div></div>',
-            unsafe_allow_html=True
-        )
-        
-        bekleyenler = [r for r in rows if r[7] == "Bekliyor"]
-        if bekleyenler:
-            secim_map = {f"#{r[0]} | {r[2]} • {r[4]} ({r[5]})": r[0] for r in bekleyenler}
-            secilen_kayit = st.selectbox("Sonuçlandırılacak Tahmin", list(secim_map.keys()))
-            c1, c2 = st.columns(2)
-            with c1:
-                if st.button("✅ Kazandı", use_container_width=True):
-                    c.execute("UPDATE kayitlar SET durum='Kazandı' WHERE id=?", (secim_map[secilen_kayit],))
-                    conn.commit()
-                    st.rerun()
-            with c2:
-                if st.button("❌ Kaybetti", use_container_width=True):
-                    c.execute("UPDATE kayitlar SET durum='Kaybetti' WHERE id=?", (secim_map[secilen_kayit],))
-                    conn.commit()
-                    st.rerun()
-        
-        for r in rows[:15]:
-            durum_renk = "#34D399" if r[7] == "Kazandı" else ("#F87171" if r[7] == "Kaybetti" else "#9CA3AF")
-            analist_kisa = r[3].split(".")[1].strip() if "." in r[3] else r[3]
-            st.markdown(
-                f'<div class="analyst-card" style="padding:12px 14px;">'
-                f'<div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#9CA3AF; margin-bottom:4px;">'
-                f'<span>{r[2]}</span><span style="color:{durum_renk}; font-weight:700;">{r[7]}</span></div>'
-                f'<div style="display:flex; justify-content:space-between; align-items:center;">'
-                f'<span style="font-weight:700; font-size:0.88rem; color:#FFF;">{r[4]} <span style="color:#60A5FA;">@{r[5]}</span></span>'
-                f'<span style="font-family:\'JetBrains Mono\',monospace; font-size:0.75rem; color:#D1D5DB;">Stake {r[6]}/10 • {analist_kisa}</span>'
-                f'</div></div>',
-                unsafe_allow_html=True
+        with st.spinner(
+            "Sharp emir defterleri, Power/Shin Devig, Dixon-Coles xG, Gaussian tempo ve "
+            "25.000 Monte Carlo simülasyonu çalıştırılıyor..."
+        ):
+            havuz = KureselVeriToplayici.bulteni_tara_ve_dagit(
+                odds_api_key=odds_api_key,
+                sports_api_key=sports_api_key,
+                maks_lig_sayisi=maks_lig
             )
+
+            if havuz.get("hata"):
+                st.error(havuz["hata"])
+            else:
+                ham_kuponlar = KasaVeRiskYoneticisi.tum_analist_kuponlarini_hesapla(havuz)
+                zengin_raporlar = DerinAnalizSentezleyici.raporlari_zenginlestir(
+                    ham_raporlar=ham_kuponlar,
+                    gemini_api_key=gemini_api_key
+                )
+                simdi_tr = datetime.now(TR_SAAT_DILIMI)
+                st.session_state["havuz"] = havuz
+                st.session_state["analist_raporlari"] = zengin_raporlar
+                st.session_state["son_tarama"] = simdi_tr.strftime("%d.%m.%Y %H:%M TSİ")
+                db.analiz_setini_kaydet(simdi_tr.strftime("%Y-%m-%d"), zengin_raporlar)
+                st.rerun()
+
+
+tab_analistler, tab_bulten, tab_kasa = st.tabs([
+    "7 Analist Masası",
+    "Canlı Bülten & Kantitatif Matris",
+    "Kasa & Performans (/20)"
+])
+
+
+with tab_analistler:
+    analist_secenekleri = ["Tüm Analistler (7 Uzman)"] + [a["ad"] for a in ANALIST_KADROSU]
+    secili_analist = st.selectbox("Uzman Analist Seçimi", analist_secenekleri)
+
+    raporlar = st.session_state["analist_raporlari"]
+    if not raporlar:
+        st.info(
+            "Yukarıdaki 'Küresel Piyasayı Tara & 7 Analisti Çalıştır' butonuna dokunarak "
+            "7 analistin 09:00–23:00 ve 23:45–08:45 TSİ kupon veya PAS kararlarını oluşturun."
+        )
+    else:
+        aktif_kupon_sayac = 0
+        pas_kupon_sayac = 0
+        for r in raporlar:
+            for k_kod in ["gunduz", "gece"]:
+                if r[k_kod].get("durum") == "AKTIF":
+                    aktif_kupon_sayac += 1
+                else:
+                    pas_kupon_sayac += 1
+
+        st.caption(
+            f"Mevcut Taramada Üretilen Aktif Kupon: {aktif_kupon_sayac} | "
+            f"Disiplin Gereği PAS Geçilen Kuşak: {pas_kupon_sayac}"
+        )
+
+        for kayit in raporlar:
+            if secili_analist != "Tüm Analistler (7 Uzman)" and kayit["analist"]["ad"] != secili_analist:
+                continue
+            MobilTerminalArayuzu.analist_kart_grubu_ciz(kayit, secili_kusak)
+
+
+with tab_bulten:
+    st.subheader("Zaman Kuşaklarına Göre İşlenmiş Kantitatif Bülten")
+    kusak_listesi = [
+        ("gunduz", "09:00 – 23:00 TSİ Gündüz / Akşam Havuzu"),
+        ("gece", "23:45 – 08:45 TSİ Gece / Sabaha Karşı Havuzu")
+    ]
+
+    for k_kod, k_baslik in kusak_listesi:
+        maclar = st.session_state["havuz"].get(k_kod, [])
+        st.markdown(f"**{k_baslik} ({len(maclar)} karşılaşma)**")
+        if not maclar:
+            st.caption("Bu pencere için aktif bülten verisi bulunmuyor.")
+            continue
+
+        satirlar = []
+        for m in maclar:
+            mat = m.get("matematik", {})
+            steam = m.get("steam_endeksi", {})
+            lik = m.get("likidite", {})
+            xg_veya_barem = (
+                f"{mat.get('ev_xg')}-{mat.get('dep_xg')} (Top {mat.get('toplam_xg')})"
+                if m["brans"] == "futbol"
+                else f"Proj {mat.get('toplam_xg')} / Barem {mat.get('toplam_barem')}"
+            )
+            satirlar.append({
+                "Saat (TSİ)": m["saat_tr"],
+                "Lig": m["lig"],
+                "Karşılaşma": m["mac"],
+                "Sharp MS": str(m.get("sharp_ms", {})),
+                "Steam %": f"+%{steam.get('en_yuksek_steam', 0)} ({steam.get('en_guclu_taraf') or '-'})",
+                "xG / Barem": xg_veya_barem,
+                "Entropi": mat.get("piyasa_entropi", "-"),
+                "Likidite": f"{lik.get('likidite_skoru', 0)}/100"
+            })
+        st.dataframe(pd.DataFrame(satirlar), use_container_width=True, hide_index=True)
+
+
+with tab_kasa:
+    st.subheader("20 Birimlik Portföy Özeti & Analist Karnesi")
+    genel_ozet = db.portfoy_genel_ozeti()
+    MobilTerminalArayuzu.kasa_kpi_kartlari_ciz(genel_ozet)
+
+    egri_verisi = db.kumulatif_bakiye_egrisi()
+    if len(egri_verisi) > 1:
+        st.markdown("#### Kümülatif Birim Performans Eğrisi (/20 Ölçeği)")
+        df_egri = pd.DataFrame(egri_verisi)
+        fig = px.line(
+            df_egri,
+            x="İşlem",
+            y="Kümülatif Birim (/20)",
+            hover_data=["Etiket"],
+            markers=True
+        )
+        fig.update_layout(
+            paper_bgcolor="#0C1322",
+            plot_bgcolor="#0C1322",
+            font_color="#E2E8F0",
+            height=290,
+            margin=dict(l=16, r=16, t=20, b=16)
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    karne_verisi = db.analist_performans_karnesi()
+    if karne_verisi:
+        st.markdown("#### 7 Analist Performans & Disiplin Tablosu")
+        st.dataframe(pd.DataFrame(karne_verisi), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.subheader("Aktif Kupon Sonuçlandırma")
+    aktif_kayitlar = db.kuponlari_listele(sadece_aktif=True, limit=45)
+    if not aktif_kayitlar:
+        st.caption("Henüz sonuçlandırılacak aktif bir kupon bulunmuyor.")
+    else:
+        for g in aktif_kayitlar:
+            c1, c2, c3, c4, c5 = st.columns([3.2, 2.2, 1, 1, 1])
+            with c1:
+                st.write(f"**{g['analist_ad']}** • {g['tarih']} ({g['kusak'].upper()})")
+            with c2:
+                st.write(f"Stake: **{g['kupon_stake']}/20** | Oran: **{g['toplam_oran']}** | `{g['durum']}`")
+            with c3:
+                if st.button("Kazandı", key=f"k_{g['id']}"):
+                    db.kupon_durumu_guncelle(g["id"], "KAZANDI")
+                    st.rerun()
+            with c4:
+                if st.button("Kaybetti", key=f"y_{g['id']}"):
+                    db.kupon_durumu_guncelle(g["id"], "KAYBETTI")
+                    st.rerun()
+            with c5:
+                if st.button("İade", key=f"i_{g['id']}"):
+                    db.kupon_durumu_guncelle(g["id"], "IADE")
+                    st.rerun()
