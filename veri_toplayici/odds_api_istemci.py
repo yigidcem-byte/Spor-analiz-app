@@ -1,213 +1,231 @@
 import requests
-from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Tuple
-from cekirdek.ayarlar_ve_sabitler import ZamanVeLigYoneticisi, TR_SAAT_DILIMI
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+from cekirdek.ayarlar_ve_sabitler import (
+    TR_SAAT_DILIMI,
+    LIG_KATALOGU,
+    ZamanVeLigYoneticisi
+)
 from piyasa_mikroyapi.sharp_steam_analiz import PiyasaMikroYapiAnalizoru
-from gol_modelleri.dixon_coles_poisson import FutbolGolModeli
-from salon_ve_buz.nba_nhl_sim import SalonVeBuzModeli
+from olasilik_motoru.devig_ve_piyasa import PiyasaOlasilikMotoru
+from gol_modelleri.dixon_coles_poisson import DixonColesPoissonMotoru
+from salon_ve_buz.nba_nhl_sim import SalonVeBuzSimulasyonMotoru
 from monte_carlo.stokastik_motor import StokastikSimulasyonMotoru
-from istihbarat_servisi.mac_derin_veri import DerinIstihbaratServisi
-
-
-ODDS_API_BASE_URL = "https://api.the-odds-api.com/v4"
-VARSAYILAN_BOLGELER = "eu,us,uk,au"
-VARSAYILAN_MARKETLER = "h2h,totals,spreads"
+from istihbarat_servisi.mac_derin_veri import MacIstihbaratServisi
 
 
 class KureselVeriToplayici:
     """
-    Küresel Bahis Piyasası Veri Toplayıcı ve Kantitatif İşlem Hattı (Pipeline):
-    - The Odds API üzerinden aktif ligleri ve çok bölgeli (eu, us, uk, au) oranları çeker
-    - Karşılaşmaları TSİ 09:00–23:00 (Gündüz) ve 23:45–08:45 (Gece) kuşaklarına ayırır
-    - Her maç için Mikro-Yapı (Sharp/Steam), Dixon-Coles/Gaussian Matematik Modeli,
-      25.000 Monte Carlo Simülasyonu ve Takım Derin İstihbaratını tek pakette birleştirir.
+    Küresel Bahis Bülteni Toplayıcı & 12 Saatlik Zaman Penceresi Motoru:
+    - Sadece şu andan itibaren önümüzdeki 12 saat içinde başlayacak maçları çeker
+    - The Odds API üzerinden h2h, totals ve spreads marketlerini tek istekte alır
+    - Mikroyapı, Devig, Dixon-Coles/Gaussian ve 25K Monte Carlo paketini birleştirir
+    - Maç başlangıç saatine göre Gündüz (09:00-23:00) ve Gece (23:45-08:45) havuzuna böler
     """
 
+    BASE_URL = "https://api.the-odds-api.com/v4/sports"
+    TARAMA_PENCERE_SAAT = 12.0
+
     @staticmethod
-    def aktif_sporlari_getir(api_key: str) -> Tuple[List[Dict], str]:
-        """The Odds API üzerinde o an aktif bülteni bulunan spor ve ligleri listeler."""
-        if not api_key or len(api_key.strip()) < 8:
-            return [], "Geçersiz veya eksik Odds API anahtarı."
-
-        url = f"{ODDS_API_BASE_URL}/sports"
+    def _iso_zamani_coz(commence_time_str: str) -> Optional[datetime]:
+        """ISO-8601 UTC zaman damgasını Türkiye saat dilimine (UTC+3) çevirir."""
+        if not commence_time_str:
+            return None
         try:
-            resp = requests.get(url, params={"apiKey": api_key.strip()}, timeout=12)
-            if resp.status_code == 401:
-                return [], "Odds API anahtarı yetkilendirilemedi (401 Unauthorized)."
-            if resp.status_code == 429:
-                return [], "Odds API aylık/dakikalık istek kotası doldu (429 Rate Limit)."
-            if resp.status_code != 200:
-                return [], f"Odds API beklenmeyen yanıt kodu: {resp.status_code}"
+            temiz = commence_time_str.replace("Z", "+00:00")
+            dt_utc = datetime.fromisoformat(temiz)
+            if dt_utc.tzinfo is None:
+                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+            return dt_utc.astimezone(TR_SAAT_DILIMI)
+        except Exception:
+            return None
 
-            veri = resp.json()
-            aktifler = [s for s in veri if s.get("active") and not s.get("has_outrights")]
-            return aktifler, ""
-        except requests.RequestException as exc:
-            return [], f"Ağ bağlantı hatası: {str(exc)}"
+    @staticmethod
+    def _kusak_belirle(dt_tr: datetime) -> str:
+        """
+        Maçın Türkiye başlangıç saatine göre Gündüz (09:00-23:00) veya
+        Gece (23:45-08:45) kuşağını belirler. Ara geçiş saatlerini en yakın
+        aktif bülten penceresine atar.
+        """
+        dakika_toplam = dt_tr.hour * 60 + dt_tr.minute
+        if 540 <= dakika_toplam <= 1380:  # 09:00 - 23:00 TSİ
+            return "gunduz"
+        if dakika_toplam >= 1425 or dakika_toplam <= 525:  # 23:45 - 08:45 TSİ
+            return "gece"
+        if 1380 < dakika_toplam < 1425:  # 23:01 - 23:44 arası gece bültenine aktarılır
+            return "gece"
+        return "gunduz"  # 08:46 - 08:59 arası sabah açılışına aktarılır
 
     @classmethod
-    def hedef_ligleri_belirle(cls, api_key: str, maks_lig_sayisi: int = 12) -> Tuple[List[Dict], str]:
-        """
-        Aktif ligler arasından kurumsal likiditesi en yüksek öncelikli futbol,
-        basketbol ve buz hokeyi liglerini seçer.
-        """
-        aktif_sporlar, hata = cls.aktif_sporlari_getir(api_key)
-        if hata:
-            return [], hata
-
-        aktif_harita = {s["key"]: s for s in aktif_sporlar}
-        oncelik_listesi = ZamanVeLigYoneticisi.oncelikli_sport_key_listesi()
-
-        secilenler: List[Dict] = []
-        eklenen_keyler = set()
-
-        for sk in oncelik_listesi:
-            if sk in aktif_harita and sk not in eklenen_keyler:
-                secilenler.append({
-                    "key": sk,
-                    "title": aktif_harita[sk].get("title", sk)
-                })
-                eklenen_keyler.add(sk)
-            if len(secilenler) >= maks_lig_sayisi:
-                return secilenler, ""
-
-        # Öncelikli listede olmayan ancak aktif olan majör liglerle tamamla
-        izinli_onekler = ("soccer_", "basketball_", "icehockey_")
-        for s in aktif_sporlar:
-            sk = s.get("key", "")
-            if sk not in eklenen_keyler and sk.startswith(izinli_onekler):
-                secilenler.append({"key": sk, "title": s.get("title", sk)})
-                eklenen_keyler.add(sk)
-            if len(secilenler) >= maks_lig_sayisi:
-                break
-
-        return secilenler, ""
-
-    @staticmethod
-    def tek_lig_oranlarini_cek(api_key: str, sport_key: str) -> List[Dict]:
-        """Belirli bir lig için tüm büroların 1X2, Alt/Üst ve Handikap oranlarını çeker."""
-        url = f"{ODDS_API_BASE_URL}/sports/{sport_key}/odds"
+    def _tek_lig_cek(
+        cls,
+        odds_api_key: str,
+        sport_key: str,
+        simdi_tr: datetime,
+        bitis_tr: datetime
+    ) -> Dict:
+        """Tek bir lig için önümüzdeki 12 saatteki maçları API'den çeker."""
+        url = f"{cls.BASE_URL}/{sport_key}/odds"
         params = {
-            "apiKey": api_key.strip(),
-            "regions": VARSAYILAN_BOLGELER,
-            "markets": VARSAYILAN_MARKETLER,
-            "oddsFormat": "decimal"
+            "apiKey": odds_api_key.strip(),
+            "regions": "eu,uk,us",
+            "markets": "h2h,totals,spreads",
+            "oddsFormat": "decimal",
+            "commenceTimeFrom": simdi_tr.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "commenceTimeTo": bitis_tr.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         }
-        try:
-            resp = requests.get(url, params=params, timeout=14)
-            if resp.status_code != 200:
-                return []
-            return resp.json()
-        except requests.RequestException:
-            return []
 
-    @staticmethod
+        try:
+            resp = requests.get(url, params=params, timeout=12)
+        except requests.RequestException as exc:
+            return {"maclar": [], "kritik_hata": f"Ağ bağlantı hatası: {exc}", "kalan_kota": None}
+
+        kalan_kota = resp.headers.get("x-requests-remaining")
+
+        if resp.status_code == 401:
+            return {
+                "maclar": [],
+                "kritik_hata": "The Odds API anahtarı geçersiz veya yetkisiz (HTTP 401).",
+                "kalan_kota": kalan_kota
+            }
+        if resp.status_code == 429:
+            return {
+                "maclar": [],
+                "kritik_hata": "The Odds API aylık/dakikalık istek kotası doldu (HTTP 429).",
+                "kalan_kota": kalan_kota
+            }
+        if resp.status_code in (404, 422):
+            # Sezon dışı veya o an bülteni kapalı lig sessizce atlanır
+            return {"maclar": [], "kritik_hata": "", "kalan_kota": kalan_kota}
+        if resp.status_code != 200:
+            return {"maclar": [], "kritik_hata": "", "kalan_kota": kalan_kota}
+
+        try:
+            ham_liste = resp.json()
+        except ValueError:
+            return {"maclar": [], "kritik_hata": "", "kalan_kota": kalan_kota}
+
+        if not isinstance(ham_liste, list):
+            return {"maclar": [], "kritik_hata": "", "kalan_kota": kalan_kota}
+
+        # İkinci güvenlik katmanı: sadece [simdi_tr, simdi_tr + 12 saat] aralığını tut
+        filtreli_maclar: List[Dict] = []
+        for item in ham_liste:
+            dt_tr = cls._iso_zamani_coz(item.get("commence_time", ""))
+            if not dt_tr:
+                continue
+            fark_saniye = (dt_tr - simdi_tr).total_seconds()
+            if -300 <= fark_saniye <= (cls.TARAMA_PENCERE_SAAT * 3600.0):
+                item["_dt_tr"] = dt_tr
+                filtreli_maclar.append(item)
+
+        return {
+            "maclar": filtreli_maclar,
+            "kritik_hata": "",
+            "kalan_kota": kalan_kota
+        }
+
+    @classmethod
     def mac_paketini_isle(
+        cls,
         ham_mac: Dict,
         sport_key: str,
-        lig_baslik: str,
-        sports_api_key: str = ""
+        sports_api_key: str,
+        lig_baslik: str
     ) -> Optional[Dict]:
-        """
-        Tek bir karşılaşmayı zaman kuşağı kontrolünden geçirir ve 4 kantitatif
-        katmandan (Mikro-Yapı, Matematik, Monte Carlo, İstihbarat) geçirerek paketler.
-        """
-        commence_iso = ham_mac.get("commence_time", "")
-        if not commence_iso:
-            return None
-
-        kusak, saat_etiket, dt_tr = ZamanVeLigYoneticisi.kusak_cozumle(commence_iso)
-        if kusak is None:
-            return None
-
-        simdi_tr = datetime.now(TR_SAAT_DILIMI)
-        # Başlamış maçları veya 32 saatten uzak maçları ele
-        if dt_tr < (simdi_tr - timedelta(minutes=10)):
-            return None
-        if dt_tr > (simdi_tr + timedelta(hours=32)):
-            return None
-
-        ev_takim = ham_mac.get("home_team", "").strip()
-        dep_takim = ham_mac.get("away_team", "").strip()
+        """Ham API maç verisini 15 modüllü kantitatif analiz nesnesine dönüştürür."""
+        ev = str(ham_mac.get("home_team", "")).strip()
+        dep = str(ham_mac.get("away_team", "")).strip()
         bookmakers = ham_mac.get("bookmakers", [])
-        if not ev_takim or not dep_takim or not bookmakers:
+        dt_tr: datetime = ham_mac.get("_dt_tr") or datetime.now(TR_SAAT_DILIMI)
+
+        if not ev or not dep or not bookmakers:
             return None
 
-        mikroyapi = PiyasaMikroYapiAnalizoru.tam_mikroyapi_analizi(bookmakers, ev_takim, dep_takim)
-        sharp_ms = mikroyapi["sharp_ms"]
+        profil = ZamanVeLigYoneticisi.lig_profili_getir(sport_key)
+        brans = profil["brans"]
+        tier = int(profil.get("tier", 2))
+
+        mikroyapi = PiyasaMikroYapiAnalizoru.tam_mikroyapi_analizi(bookmakers, ev, dep)
+        sharp_ms = mikroyapi.get("sharp_ms", {})
         if not sharp_ms:
             return None
 
-        profil = ZamanVeLigYoneticisi.lig_profili_getir(sport_key, lig_baslik)
-        brans = profil["brans"]
+        if brans == "futbol":
+            oran_sirali = [
+                sharp_ms.get("MS 1", 2.40),
+                sharp_ms.get("MS 0", 3.30),
+                sharp_ms.get("MS 2", 2.90)
+            ]
+        else:
+            oran_sirali = [
+                sharp_ms.get("MS 1", 1.90),
+                sharp_ms.get("MS 2", 1.90)
+            ]
 
-        derin_veri = DerinIstihbaratServisi.mac_istihbarati_getir(
+        hibrit = PiyasaOlasilikMotoru.hibrit_konsensus_olasilik(oran_sirali, tier=tier)
+        konsensus = hibrit["konsensus_olasiliklar"]
+
+        if brans == "futbol":
+            p_ms1, p_ms0, p_ms2 = konsensus[0], konsensus[1], konsensus[2]
+            matematik = DixonColesPoissonMotoru.futbol_mac_analizi(
+                p_ms1=p_ms1,
+                p_ms0=p_ms0,
+                p_ms2=p_ms2,
+                alt_ust_oranlar=mikroyapi.get("alt_ust", {}),
+                handikap_oranlar=mikroyapi.get("handikap", {}),
+                entropi=hibrit["entropi_skoru"],
+                shin_z=hibrit["shin_z_endeksi"]
+            )
+            simulasyon = StokastikSimulasyonMotoru.futbol_monte_carlo_25k(
+                ev_xg=matematik["ev_xg"],
+                dep_xg=matematik["dep_xg"],
+                rho=matematik.get("rho", -0.11)
+            )
+        else:
+            p_ms1, p_ms2 = konsensus[0], konsensus[1]
+            matematik = SalonVeBuzSimulasyonMotoru.salon_ve_buz_analizi(
+                brans=brans,
+                p_ms1=p_ms1,
+                p_ms2=p_ms2,
+                alt_ust_oranlar=mikroyapi.get("alt_ust", {}),
+                handikap_oranlar=mikroyapi.get("handikap", {}),
+                entropi=hibrit["entropi_skoru"],
+                shin_z=hibrit["shin_z_endeksi"]
+            )
+            simulasyon = StokastikSimulasyonMotoru.gaussian_monte_carlo_25k(
+                beklenen_fark=matematik.get("beklenen_sayi_farki", 0.0),
+                toplam_projeksiyon=matematik.get("toplam_xg", 215.0),
+                std_sapma=matematik.get("standart_sapma", 11.5),
+                barem=matematik.get("toplam_barem", 215.0)
+            )
+
+        derin_veri = MacIstihbaratServisi.mac_istihbarati_getir(
+            ev_takim=ev,
+            dep_takim=dep,
+            brans=brans,
             sport_key=sport_key,
-            ev_takim=ev_takim,
-            dep_takim=dep_takim,
-            sharp_ms=sharp_ms,
-            alt_ust=mikroyapi["alt_ust"],
             sports_api_key=sports_api_key
         )
 
-        if brans == "futbol":
-            matematik = FutbolGolModeli.analiz_et(
-                sport_key=sport_key,
-                sharp_ms=sharp_ms,
-                alt_ust=mikroyapi["alt_ust"],
-                derin_veri=derin_veri
-            )
-            simulasyon = StokastikSimulasyonMotoru.futbol_simule_et(
-                lam_ev=matematik["ev_xg"],
-                lam_dep=matematik["dep_xg"],
-                rho=matematik["dixon_coles_rho"]
-            )
-        elif brans == "buz_hokeyi":
-            matematik = SalonVeBuzModeli.analiz_et(
-                sport_key=sport_key,
-                sharp_ms=sharp_ms,
-                alt_ust=mikroyapi["alt_ust"],
-                handikap=mikroyapi["handikap"]
-            )
-            simulasyon = StokastikSimulasyonMotoru.buz_hokeyi_simule_et(
-                lam_ev=matematik["ev_xg"],
-                lam_dep=matematik["dep_xg"],
-                barem=matematik["toplam_barem"]
-            )
-        else:
-            matematik = SalonVeBuzModeli.analiz_et(
-                sport_key=sport_key,
-                sharp_ms=sharp_ms,
-                alt_ust=mikroyapi["alt_ust"],
-                handikap=mikroyapi["handikap"]
-            )
-            simulasyon = StokastikSimulasyonMotoru.basketbol_simule_et(
-                ev_beklenen=matematik["ev_xg"],
-                dep_beklenen=matematik["dep_xg"],
-                std_fark=matematik["standart_sapma"],
-                std_toplam=16.2 if "nba" in sport_key.lower() else 13.8,
-                barem=matematik["toplam_barem"]
-            )
+        kusak = cls._kusak_belirle(dt_tr)
 
         return {
-            "id": ham_mac.get("id", f"{ev_takim}_{dep_takim}_{saat_etiket}"),
+            "id": ham_mac.get("id", f"{ev}_{dep}"),
             "sport_key": sport_key,
             "brans": brans,
-            "lig": profil["ad"],
-            "tier": profil["tier"],
+            "lig": lig_baslik,
+            "ev": ev,
+            "dep": dep,
+            "mac": f"{ev} - {dep}",
+            "saat_tr": dt_tr.strftime("%H:%M"),
+            "tarih_saat_tr": dt_tr.strftime("%d.%m %H:%M"),
             "kusak": kusak,
-            "saat_tr": saat_etiket,
-            "timestamp": dt_tr.timestamp(),
-            "ev": ev_takim,
-            "dep": dep_takim,
-            "mac": f"{ev_takim} - {dep_takim}",
-            "sharp_ms": sharp_ms,
+            "sharp_ms": mikroyapi["sharp_ms"],
             "retail_ms": mikroyapi["retail_ms"],
             "en_yuksek_ms": mikroyapi["en_yuksek_ms"],
             "alt_ust": mikroyapi["alt_ust"],
             "handikap": mikroyapi["handikap"],
-            "buro_sayisi": mikroyapi["buro_sayisi"],
-            "sharp_buro_sayisi": mikroyapi["sharp_buro_sayisi"],
             "kasa_marji": mikroyapi["kasa_marji"],
             "steam_endeksi": mikroyapi["steam"],
             "likidite": mikroyapi["likidite"],
@@ -224,55 +242,84 @@ class KureselVeriToplayici:
         maks_lig_sayisi: int = 12
     ) -> Dict:
         """
-        Tüm hedef ligleri tarar ve işlenmiş karşılaşmaları 'gunduz' (09:00-23:00)
-        ve 'gece' (23:45-08:45) havuzlarına ayırarak döndürür.
+        Öncelikli ligleri tarar, yalnızca önümüzdeki 12 saat içinde başlayacak
+        karşılaşmaları işler ve Gündüz / Gece havuzlarına dağıtır.
         """
-        ligler, hata = cls.hedef_ligleri_belirle(odds_api_key, maks_lig_sayisi)
-        if hata:
-            return {
-                "gunduz": [],
-                "gece": [],
-                "taranan_lig_sayisi": 0,
-                "hata": hata
-            }
+        simdi_tr = datetime.now(TR_SAAT_DILIMI)
+        bitis_tr = simdi_tr + timedelta(hours=cls.TARAMA_PENCERE_SAAT)
 
-        gunduz_havuzu: List[Dict] = []
-        gece_havuzu: List[Dict] = []
+        secili_ligler = LIG_KATALOGU[: int(maks_lig_sayisi)]
+        gunduz_havuz: List[Dict] = []
+        gece_havuz: List[Dict] = []
+        taranan_lig = 0
+        kalan_kota_son = None
 
-        for lig in ligler:
-            sk = lig["key"]
-            baslik = lig["title"]
-            ham_maclar = cls.tek_lig_oranlarini_cek(odds_api_key, sk)
-            for hm in ham_maclar:
-                islenmis = cls.mac_paketini_isle(hm, sk, baslik, sports_api_key)
+        for lig_bilgi in secili_ligler:
+            sk = lig_bilgi["sport_key"]
+            baslik = lig_bilgi["baslik"]
+            taranan_lig += 1
+
+            sonuc = cls._tek_lig_cek(
+                odds_api_key=odds_api_key,
+                sport_key=sk,
+                simdi_tr=simdi_tr,
+                bitis_tr=bitis_tr
+            )
+
+            if sonuc.get("kalan_kota") is not None:
+                kalan_kota_son = sonuc["kalan_kota"]
+
+            if sonuc.get("kritik_hata"):
+                return {
+                    "gunduz": [],
+                    "gece": [],
+                    "taranan_lig_sayisi": taranan_lig,
+                    "hata": sonuc["kritik_hata"],
+                    "kalan_kota": kalan_kota_son
+                }
+
+            for ham_mac in sonuc.get("maclar", []):
+                islenmis = cls.mac_paketini_isle(
+                    ham_mac=ham_mac,
+                    sport_key=sk,
+                    sports_api_key=sports_api_key,
+                    lig_baslik=baslik
+                )
                 if not islenmis:
                     continue
-                if islenmis["kusak"] == "gunduz":
-                    gunduz_havuzu.append(islenmis)
-                elif islenmis["kusak"] == "gece":
-                    gece_havuzu.append(islenmis)
 
-        gunduz_havuzu.sort(key=lambda x: (x["tier"], x["timestamp"]))
-        gece_havuzu.sort(key=lambda x: (x["tier"], x["timestamp"]))
+                if islenmis["kusak"] == "gece":
+                    gece_havuz.append(islenmis)
+                else:
+                    gunduz_havuz.append(islenmis)
+
+        gunduz_havuz.sort(key=lambda x: x["saat_tr"])
+        gece_havuz.sort(key=lambda x: x["saat_tr"])
 
         return {
-            "gunduz": gunduz_havuzu,
-            "gece": gece_havuzu,
-            "taranan_lig_sayisi": len(ligler),
-            "hata": ""
+            "gunduz": gunduz_havuz,
+            "gece": gece_havuz,
+            "taranan_lig_sayisi": taranan_lig,
+            "hata": "",
+            "kalan_kota": kalan_kota_son
         }
 
     @staticmethod
     def bulten_ozet_istatistikleri(havuz: Dict) -> Dict:
-        """Arayüz üst paneli için havuz özet metriklerini hesaplar."""
-        g = havuz.get("gunduz", [])
-        n = havuz.get("gece", [])
-        tum = g + n
-        sharp_mac = sum(1 for m in tum if m.get("steam_endeksi", {}).get("en_yuksek_steam", 0) >= 1.5)
+        """Üst kontrol paneli KPI kartları için özet sayaçları döndürür."""
+        gunduz = havuz.get("gunduz", [])
+        gece = havuz.get("gece", [])
+        tum = gunduz + gece
+
+        sharp_sayac = sum(
+            1 for m in tum
+            if float(m.get("steam_endeksi", {}).get("en_yuksek_steam", 0.0)) >= 0.95
+        )
+
         return {
-            "gunduz_sayisi": len(g),
-            "gece_sayisi": len(n),
+            "gunduz_sayisi": len(gunduz),
+            "gece_sayisi": len(gece),
             "toplam_mac": len(tum),
-            "sharp_hareketli_mac": sharp_mac,
-            "taranan_lig": havuz.get("taranan_lig_sayisi", 0)
+            "sharp_hareketli": sharp_sayac,
+            "taranan_lig": int(havuz.get("taranan_lig_sayisi", 0))
         }
