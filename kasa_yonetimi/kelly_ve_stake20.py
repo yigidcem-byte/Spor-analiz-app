@@ -39,12 +39,13 @@ class KasaVeRiskYoneticisi:
             tam_kelly * RISK_YONETIM_KURALLARI["max_kelly_kesri"] * 100.0
         )
 
-        # 1–20 arası kurumsal puanlama
-        olasilik_katkisi = model_olasilik * 13.8
-        ev_katkisi = max(0.0, min(8.5, ev_yuzde * 0.72))
-        likidite_bonusu = ((likidite_skoru - 60.0) / 40.0) * 1.1
+        # +EV doğrulaması geçmiş adaylar için 1–20 kurumsal disiplin ölçeği
+        baz_disiplin = 6.2
+        olasilik_katkisi = model_olasilik * 7.5
+        ev_katkisi = max(0.0, min(6.5, ev_yuzde * 0.95))
+        likidite_bonusu = ((likidite_skoru - 60.0) / 40.0) * 1.2
 
-        ham_puan = (olasilik_katkisi + ev_katkisi + likidite_bonusu) * risk_carpani
+        ham_puan = (baz_disiplin + olasilik_katkisi + ev_katkisi + likidite_bonusu) * risk_carpani
         mac_stake = int(round(max(1.0, min(20.0, ham_puan))))
 
         return {
@@ -140,49 +141,4 @@ class KasaVeRiskYoneticisi:
 
         return {
             "durum": "AKTIF",
-            "kusak": kusak,
-            "kusak_etiket": kusak_baslik,
-            "kupon_stake": kupon_stake,
-            "toplam_oran": toplam_oran,
-            "ortalama_ev": ortalama_ev,
-            "varyans_cezasi": ceza,
-            "pas_nedeni": "",
-            "stres_testi": stres_testi,
-            "secimler": islenmis_secimler,
-            "maclar": []
-        }
-
-    @classmethod
-    def analist_kusak_islet(cls, analist: Dict, kusak_maclari: List[Dict], kusak: str) -> Dict:
-        """Tek bir analist ve tek bir zaman kuşağı için eleme + kasa yönetimini çalıştırır."""
-        aid = analist["id"]
-        if aid in ("kerem_poisson", "mert_keskin", "cem_tempo"):
-            adaylar, en_yuksek_ev = SayisalPiyasaTempoFiltresi.grup_a_analist_calistir(aid, kusak_maclari)
-        else:
-            adaylar, en_yuksek_ev = TaktikUnderdogGeceKasaFiltresi.grup_b_analist_calistir(aid, kusak_maclari, kusak)
-
-        return cls.kupon_paketi_olustur(
-            analist=analist,
-            kusak=kusak,
-            secilen_adaylar=adaylar,
-            taranan_mac_sayisi=len(kusak_maclari),
-            en_yakin_ev=en_yuksek_ev
-        )
-
-    @classmethod
-    def tum_analist_kuponlarini_hesapla(cls, havuz: Dict[str, List[Dict]]) -> List[Dict]:
-        """7 analistin tamamı için Gündüz ve Gece ham kupon portföylerini üretir."""
-        tum_analistler = AnalistKarakterYoneticisi.tum_analistleri_getir()
-        gunduz_maclar = havuz.get("gunduz", [])
-        gece_maclar = havuz.get("gece", [])
-
-        sonuc_listesi: List[Dict] = []
-        for analist in tum_analistler:
-            gunduz_paket = cls.analist_kusak_islet(analist, gunduz_maclar, "gunduz")
-            gece_paket = cls.analist_kusak_islet(analist, gece_maclar, "gece")
-            sonuc_listesi.append({
-                "analist": analist,
-                "gunduz": gunduz_paket,
-                "gece": gece_paket
-            })
-        return sonuc_listesi
+            "kusak": kusak
