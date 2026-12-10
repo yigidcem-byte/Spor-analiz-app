@@ -1,3 +1,9 @@
+import importlib.util, os, sys
+_d = os.path.dirname(os.path.abspath(__file__))
+_s = importlib.util.spec_from_file_location("analysts", os.path.join(_d, "__init__.py"), submodule_search_locations=[_d])
+_m = importlib.util.module_from_spec(_s)
+sys.modules["analysts"] = _m
+_s.loader.exec_module(_m)
 import streamlit as st
 import pandas as pd
 import plotly.express as px
